@@ -15,7 +15,7 @@ unlike lint_skills.py, which prints a NOTE and exits 0 when the denylist is abse
 Exit codes:
   0  clean
   1  one or more banned identifiers found
-  2  fail-closed: no denylist loaded (missing/empty)
+  2  fail-closed: invalid or unavailable denylist, or scan could not complete
 
 Stdlib only — no pip install needed in CI.
 
@@ -71,10 +71,34 @@ def load_denylist():
     local = os.path.join(SCRIPTS_DIR, ".identifier-denylist.local")
     if os.path.exists(local):
         with open(local, encoding="utf-8") as fh:
-            for line in fh:
-                name = " ".join(line.strip().lower().split())
-                if name and not name.startswith("#"):
-                    hashes.add(hashlib.sha256(name.encode()).hexdigest())
+            for line_no, line in enumerate(fh, 1):
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                # Tokenize the entry exactly as the scanner shingles text (WORD_RE),
+                # so a name with punctuation (`Example-Corp`, `example.io`) hashes to
+                # a shingle the scan can actually produce (#267). A plain lowercase
+                # kept the punctuation and could never match a `[a-z0-9]+` shingle.
+                words = WORD_RE.findall(stripped.lower())
+                if not words:
+                    continue
+                if len(words) > 2:
+                    # The scanner only emits 1- and 2-word shingles, so a 3+ word
+                    # entry can never match as a unit — fail CLOSED, never silently
+                    # pass. Split it into ≤2-word names or add a .sha256 digest.
+                    msg = (f"scan_identifiers: FAIL-CLOSED — denylist entry at "
+                           f"{local}:{line_no} has more than two words; a 3+ word "
+                           f"name cannot be matched. Split it or add its sha256.")
+                    print(f"::error:: {msg}" if os.environ.get("GITHUB_ACTIONS")
+                          else f"ERROR {msg}", file=sys.stderr)
+                    raise SystemExit(2)
+                hashes.add(hashlib.sha256(" ".join(words).encode()).hexdigest())
+                if len(words) == 2:
+                    # Also match the concatenated form: a two-word name leaks as a
+                    # single token in a hostname / subdomain / package name
+                    # (acmecorp.example.com), which tokenizes to one word and never
+                    # equals the spaced shingle "acme corp" (#340).
+                    hashes.add(hashlib.sha256("".join(words).encode()).hexdigest())
     return hashes
 
 
@@ -85,6 +109,7 @@ def shingles(text):
         yield w
         if i + 1 < len(words):
             yield w + " " + words[i + 1]
+            yield w + words[i + 1]
 
 
 def tracked_text_files():
@@ -128,11 +153,8 @@ def scan_file(rel, denylist):
     """Return list of (lineno, shingle) hits. Per-line so we can report locations;
     real client names always sit on a single line."""
     path = os.path.join(REPO, rel)
-    try:
-        with open(path, encoding="utf-8", errors="ignore") as fh:
-            return scan_lines(fh, denylist)
-    except (OSError, UnicodeError):
-        return []
+    with open(path, encoding="utf-8", errors="ignore") as fh:
+        return scan_lines(fh, denylist)
 
 
 def scan_lines(lines, denylist):
@@ -167,9 +189,19 @@ def main(argv):
         else:
             files = [(path, None) for path in tracked_text_files()]
 
+        scanned = 0
         total = 0
         for rel, oid in files:
-            hits = scan_staged_blob(oid, denylist) if staged else scan_file(rel, denylist)
+            try:
+                hits = scan_staged_blob(oid, denylist) if staged else scan_file(rel, denylist)
+            except OSError as exc:
+                if not argv and isinstance(exc, FileNotFoundError):
+                    # A tracked path can be absent after an unstaged deletion.
+                    continue
+                print(f"ERROR scan_identifiers: could not read {rel!r}: {exc.strerror}",
+                      file=sys.stderr)
+                return 2
+            scanned += 1
             for lineno, _ in hits:
                 m = (f"{rel}:{lineno}: CLIENT-IDENTIFIER MATCH — banned shingle "
                      f"(hash matched). Remove client/engagement identifiers before committing.")
@@ -179,7 +211,7 @@ def main(argv):
         print("ERROR scan_identifiers: failed to read the staged snapshot.", file=sys.stderr)
         return 2
 
-    print(f"\nscan_identifiers: scanned {len(files)} file(s), {total} match(es), "
+    print(f"\nscan_identifiers: scanned {scanned} file(s), {total} match(es), "
           f"{len(denylist)} denylist entr(ies).")
     return 1 if total else 0
 

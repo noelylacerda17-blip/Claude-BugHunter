@@ -77,6 +77,7 @@ NON_HOST_TYPES = {
 }
 
 START, END = "<!-- cbh-import:start -->", "<!-- cbh-import:end -->"
+PARTIAL_MARKER = "> ⚠️ **PARTIAL SCOPE**"
 REVIEW_HEADING = "## Needs manual review"
 OTHER_HEADING = "## Other assets"
 EXCLUDED_HEADING = "## Excluded findings"
@@ -124,6 +125,9 @@ class Program:
     entries: list = field(default_factory=list)
     conduct: list = field(default_factory=list)     # extracted researcher-conduct rules
     exclusions: list = field(default_factory=list)  # out-of-scope finding classes (text mode)
+    partial: bool = False          # source export was truncated; deny rules may be missing
+    scope_total: int | None = None
+    scope_returned: int | None = None
 
     def summary(self):
         ins = sum(len(e.rules) for e in self.entries if e.side == "in" and e.status == "rule")
@@ -150,9 +154,19 @@ def _one_line(text, limit=140):
     return s if len(s) <= limit else s[:limit - 1].rstrip() + "…"
 
 
+_IDNA2008_DEVIATION = ("ß", "ς", "‌", "‍")  # ß ς ZWNJ ZWJ — see engine/scope.py (#303)
+
+
 def _idna(host):
     if host.isascii():
         return host
+    if any(c in host for c in _IDNA2008_DEVIATION):
+        import unicodedata
+        try:
+            return ".".join(lbl if lbl.isascii() else "xn--" + lbl.encode("punycode").decode("ascii")
+                            for lbl in unicodedata.normalize("NFKC", host).lower().split("."))
+        except (UnicodeError, ValueError):
+            return host
     try:
         return host.encode("idna").decode("ascii")
     except UnicodeError:
@@ -207,6 +221,14 @@ def _ip_rules(token):
     return [str(n) for n in ipaddress.summarize_address_range(a, b)]
 
 
+def _whole_host(path):
+    """True when a path excludes/covers the whole host, not a sub-path. Any path
+    made only of `*` and `/` (``, `*`, `*/`, `/**`, `/*/*`) means the host itself;
+    the old literal set `("", "*", "*/")` missed `/**`, so a `host/**` out-of-scope
+    asset wrote no deny rule and stayed testable (#265)."""
+    return path.strip("*/ ") == ""
+
+
 def _parse_token(token, side):
     """One identifier with no spaces -> (rules, note) or (None, reason).
 
@@ -215,19 +237,32 @@ def _parse_token(token, side):
     """
     t = _SCHEME.sub("", token.strip())
     t = t.split("@")[-1] if "@" in t.split("/")[0] else t      # drop userinfo
+    t = t.split("?", 1)[0].split("#", 1)[0]                    # query/fragment never narrow the host
     ips = _ip_rules(t)
     if ips:
         return ips, ""
     hostport, _, path = t.partition("/")
-    path = path.split("#")[0]
+    # A query or fragment never narrows the host: `host/?lang=en` is the host's
+    # root, exactly like `host?lang=en` and `host/#/login` already were.
+    path = path.split("#")[0].split("?")[0]
     hostport = hostport.split("?")[0].split("#")[0]
     note = ""
     if hostport.startswith("["):                               # [v6]:port
-        v6 = hostport[1:].split("]")[0]
-        ips = _ip_rules(v6)
-        if ips:
-            return ips, ""
-        return None, "unparseable IPv6 literal"
+        v6, sep, rest = hostport[1:].partition("]")
+        if not sep:
+            return None, "unparseable IPv6 literal"
+        if rest:
+            if not (rest.startswith(":") and rest[1:].isdigit()):
+                return None, "unparseable host:port"
+            note = f"port {rest[1:]}"
+        try:
+            ip = str(ipaddress.IPv6Address(v6.split("%")[0]))
+        except ValueError:
+            return None, "unparseable IPv6 literal"
+        path = path.strip()
+        if not _whole_host(path):
+            return [], "path:/" + path + "|" + ip
+        return [ip], note
     host, _, port = hostport.partition(":")
     if port:
         if not port.isdigit():
@@ -237,10 +272,10 @@ def _parse_token(token, side):
     path = path.strip()
     ips = _ip_rules(host)                                      # 203.0.113.7:8443/x
     if ips:
-        if path not in ("", "*", "*/"):
+        if not _whole_host(path):
             return [], "path:/" + path + "|" + ips[0]
         return ips, note
-    path_limited = path not in ("", "*", "*/")
+    path_limited = not _whole_host(path)
     if host.startswith("*.") and "*" not in host[2:]:
         base = host[2:]
         if not _valid_host(base):
@@ -267,6 +302,26 @@ def _expand_braces(token):
     if not m:
         return [token]
     return [token[:m.start()] + alt.strip() + token[m.end():] for alt in m.group(1).split(",")]
+
+
+def _has_placeholder(s):
+    """True when `s` carries `<...>` or non-IPv6 `[...]` template brackets.
+    Bracketed IPv6 literals (`https://[2001:db8::1]:8443/`) are valid hosts, not
+    placeholders."""
+    if "<" in s or ">" in s:
+        return True
+    if "[" not in s and "]" not in s:
+        return False
+
+    def _strip_v6(m):
+        try:
+            ipaddress.IPv6Address(m.group(1).split("%")[0])
+            return ""
+        except ValueError:
+            return m.group(0)
+
+    rest = re.sub(r"\[([^\[\]]+)\]", _strip_v6, s)
+    return "[" in rest or "]" in rest
 
 
 def classify(raw, asset_type, side, host_typed=None):
@@ -298,7 +353,7 @@ def classify(raw, asset_type, side, host_typed=None):
         e.status = "review" if hosty else "other"
         e.reason = "free text, not a single asset"
         return e
-    elif re.search(r"[<>\[\]]", s):
+    elif _has_placeholder(s):
         e.status, e.reason = ("review" if hosty else "other"), "placeholder or template"
         return e
     else:
@@ -344,6 +399,18 @@ def classify(raw, asset_type, side, host_typed=None):
 # ============================================================
 # Platform records -> Program
 # ============================================================
+def _scope_list(container, key, where):
+    """`container[key]` as a list of JSON objects. Hand-written or truncated scope
+    JSON often has plain strings there; reject it with the importer's ValueError
+    instead of letting `.get` raise an AttributeError traceback."""
+    items = container.get(key) or []
+    if not isinstance(items, list) or not all(isinstance(t, dict) for t in items):
+        raise ValueError(f'{where}: "{key}" must be a list of scope objects '
+                         f'(e.g. {{"asset_identifier": "app.example.com", "asset_type": "URL"}}), '
+                         f'not plain values')
+    return items
+
+
 def _h1_entry(t, side):
     e = classify(t.get("asset_identifier"), t.get("asset_type"), side)
     e.bounty = t.get("eligible_for_bounty")
@@ -356,10 +423,13 @@ def program_from_record(platform, rec):
     """One bounty-targets-data program record -> Program."""
     platform = PLATFORMS.get(platform, platform)
     targets = rec.get("targets") or {}
+    if not isinstance(targets, dict):
+        raise ValueError('program record: "targets" must be an object with in_scope / '
+                         'out_of_scope scope lists, not plain values')
     p = Program(platform=platform, handle=_record_handle(platform, rec),
                 name=_one_line(rec.get("name") or "", 120), url=rec.get("url") or "")
     for key, side in (("in_scope", "in"), ("out_of_scope", "out")):
-        for t in targets.get(key) or []:
+        for t in _scope_list(targets, key, "program record targets"):
             if platform == "hackerone":
                 # HackerOne marks out-of-scope assets with eligible_for_submission=false.
                 s = "out" if t.get("eligible_for_submission") is False else side
@@ -383,19 +453,63 @@ def program_from_record(platform, rec):
     return p
 
 
-def program_from_json(obj, ref=""):
+def _scope_truncation(obj):
+    """(truncated, returned, total) for a HackerOne MCP scope payload.
+
+    `get_program_scope` reports how many assets the program has and how many it
+    returned. When fewer came back — an old server that stopped at first:100, the
+    5,000-asset pagination cap, or a cursor that stopped advancing — the tail is
+    missing, and dropped entries are often out-of-scope deny rules (#304). A
+    payload with no totals (bounty-targets-data, hand-written JSON) cannot be
+    checked and is not blocked.
+    """
+    def _int(key):
+        v = obj.get(key)
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+    total = _int("scope_total")
+    returned = _int("scope_returned")
+    if returned is None:
+        inc, out = obj.get("in_scope"), obj.get("out_of_scope")
+        if isinstance(inc, list) or isinstance(out, list):
+            returned = (len(inc) if isinstance(inc, list) else 0) + \
+                       (len(out) if isinstance(out, list) else 0)
+    truncated = obj.get("scope_truncated") is True
+    if total is not None and returned is not None and returned < total:
+        truncated = True
+    return truncated, returned, total
+
+
+def program_from_json(obj, ref="", allow_partial=False):
     """HackerOne MCP output (`get_program_scope` / `get_my_program`) or a single
-    bounty-targets-data record."""
+    bounty-targets-data record.
+
+    Fails closed on a truncated HackerOne export: the importer builds the gate the
+    unattended engine trusts, and a missing out-of-scope rule is not a narrower
+    allow-list — it leaves a host the program excluded testable whenever an
+    in-scope wildcard covers it. Pass `allow_partial=True` only when the operator
+    accepts that risk; the rendered scope.md carries a loud warning.
+    """
     if isinstance(obj, dict) and "targets" in obj:
         platform = _guess_platform_of_record(obj)
         return program_from_record(platform, obj)
     if not isinstance(obj, dict) or not ("in_scope" in obj or "out_of_scope" in obj):
         raise ValueError("JSON is neither HackerOne MCP scope output nor a bounty-targets-data record")
+    truncated, returned, total = _scope_truncation(obj)
+    if truncated and not allow_partial:
+        got = f"{returned} of {total}" if total is not None and returned is not None \
+            else (f"{returned}" if returned is not None else "an unknown number")
+        raise ValueError(
+            f"program scope is truncated ({got} assets returned). Missing out-of-scope entries "
+            f"can leave excluded hosts testable; re-fetch the scope with a server that pages "
+            f"through every structured_scope (get_program_scope does). If you accept the risk, "
+            f"re-run with --allow-partial.")
     handle = str(obj.get("program") or obj.get("handle") or ref or "program")
     p = Program(platform="hackerone", handle=handle, name=_one_line(obj.get("name") or "", 120),
-                url=f"https://hackerone.com/{urllib.parse.quote(handle, safe='')}")
+                url=f"https://hackerone.com/{urllib.parse.quote(handle, safe='')}",
+                partial=truncated, scope_total=total, scope_returned=returned)
     for key, side in (("in_scope", "in"), ("out_of_scope", "out")):
-        for t in obj.get(key) or []:
+        for t in _scope_list(obj, key, "scope JSON"):
             s = "out" if t.get("eligible_for_submission") is False else side
             p.entries.append(_h1_entry(t, s))
     if obj.get("policy"):
@@ -485,6 +599,22 @@ def _text_label(line):
     return None
 
 
+# Header labels and asset-type columns are not identifiers. Program pages write
+# the same table in both column orders ("Asset | Type" and "Type | Asset"), so the
+# identifier is the first cell that is neither a header word nor a type word (#235).
+_TABLE_META = {
+    "type", "asset", "assets", "target", "targets", "domain", "domains",
+    "identifier", "identifiers", "name", "category", "program", "severity",
+    "max severity", "max-severity", "description", "notes", "status", "bounty", "web",
+    "host", "hostname", "ip-address", "ip-range",
+    *(t.replace("_", "-") for t in HOST_TYPES | NON_HOST_TYPES),
+}
+
+
+def _table_meta(cell):
+    return re.sub(r"[\s*_]+", "-", cell.strip().lower()).strip("-") in _TABLE_META
+
+
 def _first_cell(line):
     s = line.strip()
     s = re.sub(r"^(?:[-*•+]|\d+[.)])\s+", "", s)               # bullet / numbered list
@@ -492,10 +622,29 @@ def _first_cell(line):
         cells = [c.strip() for c in s.strip("|").split("|")]
         if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
             return ""                                          # table separator row
-        s = next((c for c in cells if c), "")
+        s = next((c for c in cells if c and not _table_meta(c)), "")
     elif "\t" in s:
-        s = s.split("\t", 1)[0]
-    return s.strip().strip("`")
+        s = next((c for c in s.split("\t") if c.strip() and not _table_meta(c)), "")
+    s = s.strip().strip("`")
+    for mark in ("**", "__"):                                  # strip markdown emphasis
+        if s.startswith(mark) and s.endswith(mark) and len(s) > 2 * len(mark):
+            s = s[len(mark):-len(mark)]
+            break
+    return s.strip()
+
+
+def _host_prefixed(cell):
+    """True when a free-text line starts with a host/IP then adds a description.
+    On the out-of-scope side such a line must fail closed — classify() sends it to
+    manual review instead of filing it as a free-text exclusion note (#235)."""
+    parts = cell.split()
+    token = parts[0].strip("*_`)[] ,;:").rstrip(".").lower() if parts else ""
+    if not token:
+        return False
+    if _valid_host(token) or _ip_rules(token):
+        return True
+    got, why = _parse_token(parts[0].strip("*_`),;"), "out")
+    return got is not None or why.startswith("path:")
 
 
 def program_from_text(text, name="program"):
@@ -519,9 +668,12 @@ def program_from_text(text, name="program"):
         cell = _first_cell(line)
         if not cell or cell.lower() in ("asset", "assets", "target", "domain", "identifier"):
             continue
-        looks_like_asset = not re.search(r"\s", cell.split(" (")[0]) and "." in cell
+        head = cell.split(" (")[0]
+        looks_like_asset = not re.search(r"\s", head) and ("." in head or head.count(":") >= 2)
         if looks_like_asset or _IP_RANGE.match(cell):
             p.entries.append(classify(cell, "", section, host_typed=True))
+        elif section == "out" and _host_prefixed(cell):
+            p.entries.append(classify(cell, "", "out", host_typed=True))
         elif section == "out":
             p.exclusions.append(_one_line(cell, 160))
         else:
@@ -751,8 +903,16 @@ def _block(lines, empty):
 def _source_line(p, today=None):
     today = today or datetime.date.today().isoformat()
     origin = f"{p.url} ({p.source})" if p.url and p.source else (p.url or p.source or p.handle)
-    return (f"> Imported from {origin} on {today} by `cbh scope import`. "
+    line = (f"> Imported from {origin} on {today} by `cbh scope import`. "
             f"Re-run it to refresh; bullets outside the cbh-import markers are yours and are kept.")
+    if not p.partial:
+        return line
+    got = f"{p.scope_returned} of {p.scope_total}" if p.scope_total is not None \
+        else f"{p.scope_returned}"
+    return (line + "\n" + PARTIAL_MARKER +
+            f" — only {got} assets were returned. Missing out-of-scope entries can leave "
+            f"excluded hosts testable under an in-scope wildcard; re-import a complete export "
+            f"before running the engine.")
 
 
 def render(p, title=None, today=None):
@@ -877,7 +1037,8 @@ def merge(existing, p, today=None):
 
     # 3. missing In / Out sections are appended after the preamble
     head = kept[0]
-    head["body"] = [ln for ln in head["body"] if not ln.startswith("> Imported from ")]
+    head["body"] = [ln for ln in head["body"]
+                    if not ln.startswith("> Imported from ") and not ln.startswith(PARTIAL_MARKER)]
     title_at = next((i for i, ln in enumerate(head["body"]) if ln.startswith("# ")), None)
     src = _source_line(p, today)
     if title_at is None:

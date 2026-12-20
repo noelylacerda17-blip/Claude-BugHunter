@@ -1,6 +1,6 @@
 ---
 name: hunt-graphql
-description: Hunting skill for graphql vulnerabilities. Built from 12 public bug bounty reports across IDOR via node() / GID, mutation IDOR including AI/LLM features, cross-tenant IDOR, SSRF via argument, batching-DoS, query-cost-bypass, SQLi via argument, broken-object-level-authz, auth-bypass via unscoped mutations, and PII exposure from missing field-level authz. Use when hunting graphql on any target.
+description: Hunting skill for graphql vulnerabilities. Built from 26 cited public bug bounty reports across IDOR via node() / GID, mutation IDOR including AI/LLM features, cross-tenant IDOR, SSRF via argument, batching-DoS, query-cost-bypass, SQLi via argument, broken-object-level-authz, auth-bypass via unscoped mutations, and PII exposure from missing field-level authz. Use when hunting graphql on any target.
 sources: hackerone_public, github, gitlab_security
 report_count: 26
 ---
@@ -200,7 +200,9 @@ inql -t https://target/graphql --generate-queries
 python3 clairvoyance.py -u https://target/graphql -H "Authorization: Bearer TOKEN" -w wordlist.txt -o schema.json
 
 # GraphQL Cop — scan for common misconfigurations (introspection enabled, no depth limits, etc.)
-graphql-cop -t https://target/graphql
+# Install from source — the PyPI `graphql-cop` name is a quarantined third party, not the author's:
+#   git clone https://github.com/dolevf/graphql-cop && python3 -m pip install -r graphql-cop/requirements.txt
+python3 graphql-cop.py -t https://target/graphql
 ```
 
 ---

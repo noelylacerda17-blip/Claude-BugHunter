@@ -300,8 +300,9 @@ def configure_proxy_from_args(args: argparse.Namespace) -> None:
 
 
 def _recon_hostname(value: str) -> str | None:
+    from cbh.scope_import import _idna  # IDNA 2008 for ß/ς, not the 2003 codec
     try:
-        hostname = value.encode("idna").decode("ascii").lower().removesuffix(".")
+        hostname = _idna(value).lower().removesuffix(".")
     except UnicodeError:
         return None
     label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -381,6 +382,7 @@ def cmd_recon(args: argparse.Namespace) -> int:
             if rec:
                 rec["host"] = host
                 live.append(rec)
+    live.sort(key=lambda r: r["host"])
     (out_dir / "live-hosts.json").write_text(json.dumps(live, indent=2), encoding="utf-8")
     say(f"  HTTP-live: {color(str(len(live)), 'bold')} / {len(resolved)}")
 
@@ -442,20 +444,42 @@ def write_recon_summary(target: str, subs: set[str], resolved: dict, live: list,
 # ============================================================
 # recon→hunt manifest (the integration handoff contract)
 # ============================================================
-PRODUCER = "cbh-recon/2.1.0"
+PRODUCER = "cbh-recon/2.1.1"
 
-# subdomain keywords → triage priority + rationale for ranked_surface
-_P1_HINTS = ("api.", "api-", "graphql", "auth.", "sso.", "login.", "account.",
-             "admin.", "internal.", "intranet.", "staging.", "stage.", "dev.",
-             "test.", "uat.", "qa.", "gateway.", "gw.", "vpn.", "portal.")
-_KILL_HINTS = ("cdn.", "static.", "assets.", "img.", "images.", "media.", "fonts.")
+# subdomain keywords → triage priority + rationale for ranked_surface.
+# Each is a whole DNS label (or a dash-joined part of one: api-v2, dev-portal),
+# never a substring: "vpn" must not match acmevpn, nor "test" latest.
+_P1_HINTS = ("api", "auth", "sso", "login", "account", "admin", "internal",
+             "intranet", "staging", "stage", "dev", "test", "uat", "qa",
+             "gateway", "gw", "vpn", "portal")
+_P1_ANYWHERE = ("graphql",)
+_KILL_HINTS = ("cdn", "static", "assets", "img", "images", "media", "fonts")
 
 
-def _rank_host(host: str) -> tuple[str, str]:
-    h = host.lower()
-    if any(k in h for k in _P1_HINTS):
+def _subdomain_labels(host: str, target: str | None) -> list[str]:
+    """The labels a host adds in front of the recon target.
+
+    Only these say anything about the host: the target's own labels are shared
+    by every host, so a hint in them (acmevpn.test, latest.test) would rank them
+    all alike. With no target, or for the target itself, drop the last two
+    labels as an approximation of the registrable domain."""
+    labels = host.lower().rstrip(".").split(".")
+    t = (target or "").lower().rstrip(".")
+    if t and host.lower().rstrip(".").endswith("." + t):
+        return labels[: len(labels) - len(t.split("."))]
+    return labels[:-2]
+
+
+def _label_has(label: str, word: str) -> bool:
+    return label == word or label.startswith(word + "-") or label.endswith("-" + word)
+
+
+def _rank_host(host: str, target: str | None = None) -> tuple[str, str]:
+    labels = _subdomain_labels(host, target)
+    if any(_label_has(lb, w) for lb in labels for w in _P1_HINTS) \
+            or any(w in lb for lb in labels for w in _P1_ANYWHERE):
         return "P1", "high-value surface (api/auth/admin/non-prod)"
-    if any(h.startswith(k) for k in _KILL_HINTS):
+    if labels and labels[0] in _KILL_HINTS:
         return "KILL", "static/CDN host — low yield"
     return "P2", "standard web surface"
 
@@ -483,7 +507,7 @@ def build_manifest(target: str, subs: set, resolved: dict, live: list) -> dict:
     ranked = []
     for host in sorted(live_by_host):
         r = live_by_host[host]
-        prio, why = _rank_host(host)
+        prio, why = _rank_host(host, target)
         bug_classes = sorted(classify_url(r["url"])["matches"].keys()) if r.get("url") else []
         ranked.append({"url": r.get("url"), "host": host, "bug_classes": bug_classes,
                        "priority": prio, "rationale": why})
@@ -551,8 +575,12 @@ URL_PATTERN_TO_SKILLS = [
     (r"/search\?", ["hunt-xss", "hunt-sqli"]),
     (r"[?&]q=|[?&]query=|[?&]s=", ["hunt-xss"]),
     (r"\.(php|aspx?|cgi|jsp)", ["hunt-rce", "hunt-aspnet"]),
-    (r"/(admin|management|debug|test|staging|dev|internal)", ["hunt-auth-bypass"]),
-    (r"/jenkins|jnlpJars|/cli", ["hunt-rce"]),  # CVE-2024-23897
+    # "test", "dev" and "cli" are also the start of /testimonials, /devices and
+    # /clients, so they count only where the path word ends ("/dev", "/tests",
+    # "/cli?remoting=false"); /administrator and /debugger still match.
+    (r"/(admin|management|debug|staging|internal|test(?:s|ing)?(?![a-z])|dev(?![a-z]))",
+     ["hunt-auth-bypass"]),
+    (r"/jenkins|jnlpJars|/cli(?=[/?#;]|$)", ["hunt-rce"]),  # CVE-2024-23897
     (r"/functionRouter|/uppercase|/lowercase", ["hunt-rce", "hunt-ssti"]),  # Spring Cloud Function
     (r"/(2fa|mfa|otp|verify)", ["hunt-mfa-bypass"]),
     (r"/(coupon|promo|cart|checkout)", ["hunt-business-logic", "hunt-race-condition"]),
@@ -568,7 +596,10 @@ def classify_url(url: str) -> dict:
 
     # Prefix // for schemeless input so the host lands in netloc, not path —
     # otherwise `api.php.net/x` puts the host in parsed.path and `.php` fires.
-    parsed = urllib.parse.urlparse(url if "://" in url else "//" + url)
+    # Anchor on a real leading scheme, not a bare "://" substring: an embedded
+    # URL in the query (`api.php.net/x?next=https://e.com`) must still be prefixed.
+    has_scheme = re.match(r"(?i)^[a-z][a-z0-9+.-]*://", url)
+    parsed = urllib.parse.urlparse(url if has_scheme else "//" + url)
     raw = url
     # Match path patterns against the request target (path+query), never the host:
     # `//verify.example.com` otherwise supplies a leading `/verify` and false-triggers.
@@ -693,19 +724,54 @@ _Q3_SCOPE_KEYS = ("scope", "asset", "target", "affected asset", "in scope", "out
 
 
 def _signal_hit(signal, text: str) -> bool:
-    """One triage signal: a compiled pattern searches, a string is a substring."""
+    """One triage signal: a compiled pattern searches, a string matches as whole words.
+
+    As plain substrings, "low" was found in "follow" and "rce" in "source", so
+    ordinary prose answered Q2 and Q6. A plural still counts ("credentials"), and
+    "-" or "_" ends a word ("in-scope", "session_id")."""
     if isinstance(signal, re.Pattern):
         return signal.search(text) is not None
-    return signal.lower() in text
+    sig = signal.lower()
+    end = r"s?(?![a-z0-9])" if sig[-1].isalnum() else ""
+    return re.search(r"(?<![a-z0-9])" + re.escape(sig) + end, text) is not None
+
+
+_Q3_NEGATORS = ("not", "never", "no")
+
+
+def _strong_disavowal(norm: str) -> bool:
+    # A STRONG phrase disavows the asset unless it is itself negated:
+    # "not out of scope" means in scope. Phrases that already begin with a
+    # negator ("not in scope") are disavowals in their own right.
+    for phrase in _Q3_STRONG:
+        for m in re.finditer(r"\b" + re.escape(phrase) + r"\b", norm):
+            if phrase.startswith(_Q3_NEGATORS):
+                return True
+            prev_words = re.findall(r"[a-z']+", norm[: m.start()])
+            prev = prev_words[-1] if prev_words else ""
+            if prev in _Q3_NEGATORS or prev.endswith("n't"):
+                continue
+            return True
+    return False
+
+
+def _weak_disavowal(value: str) -> bool:
+    # A WEAK word disavows scope only as a standalone assessment of the asset,
+    # not when it is glued into a hostname or identifier
+    # ("Asset: unknown-service.example.com" is a real target, not "unknown").
+    for w in _Q3_WEAK:
+        if re.search(r"(?<![\w.-])" + re.escape(w) + r"(?![\w-])(?!\.\w)", value):
+            return True
+    return False
 
 
 def _q3_scope_negated(text: str) -> bool:
     for ln in text.splitlines():
         norm = ln.replace("-", " ").lower()
-        if any(phrase in norm for phrase in _Q3_STRONG):
+        if _strong_disavowal(norm):
             return True
         key = norm.split(":", 1)[0].strip("*`•# ").strip()
-        if key in _Q3_SCOPE_KEYS and any(w in norm for w in _Q3_WEAK):
+        if key in _Q3_SCOPE_KEYS and ":" in ln and _weak_disavowal(ln.split(":", 1)[1].lower()):
             return True
     return False
 
@@ -803,14 +869,17 @@ def parse_finding_metadata(text: str) -> dict:
         "summary": ("summary", "description"),
         "steps": ("steps", "reproduction", "reproduce", "proof of concept", "proof", "poc"),
         "impact": ("impact",),
-        "remediation": ("remediation", "fix", "mitigation"),
+        "remediation": ("remediation", "fix", "mitigation", "recommendation", "recommendations"),
     }
     for key, headings in sections.items():
-        # keyword may be followed by more words on the heading line (e.g.
-        # "## Steps to reproduce"); require a space before them so it does not
-        # match mid-word ("## Stepsister").
-        pattern = (r"^##[ \t]*(?:" + "|".join(headings)
-                   + r")(?:[ \t][^\n]*)?[ \t]*\n(.*?)(?=^#{1,2}(?!#)|\Z)")
+        # keyword may be followed by more words or punctuation on the heading
+        # line ("## Steps to reproduce", "## Impact:", "## Proof-of-Concept");
+        # it must not be followed by a word character, so it does not match
+        # mid-word ("## Stepsister"). It may also follow one qualifier:
+        # the report-writing skill's templates use "## Recommended Fix", and
+        # this command's own drafts use "## Suggested remediation".
+        pattern = (r"^##[ \t]*(?:(?:suggested|recommended|proposed)[ \t]+)?(?:" + "|".join(headings)
+                   + r")(?!\w)[^\n]*\n(.*?)(?=^#{1,2}(?!#)|\Z)")
         match = re.search(pattern, headings_only, re.I | re.M | re.S)
         if match and not md.get(key):
             start, end = match.span(1)
@@ -838,7 +907,8 @@ def render_report(md: dict, platform: str, reporter: str = None) -> str:
     asset = md.get("asset") or md.get("endpoint") or "(fill in)"
     # Never leak the OS login name into a public draft (#190): take the handle
     # from --reporter / CBH_REPORTER, else a placeholder the operator fills in.
-    user = reporter or os.environ.get("CBH_REPORTER") or "(your handle)"
+    handle = reporter or os.environ.get("CBH_REPORTER")
+    user = handle or "(your handle)"
     today = datetime.date.today().isoformat()
 
     if platform == "bugcrowd":
@@ -870,7 +940,7 @@ The closest VRT category for this finding is _<VRT-path>_, which Bugcrowd defaul
 {remediation}
 
 ## Researcher account
-- Bugcrowd handle: _<your-handle>_
+- Bugcrowd handle: {handle or '_<your-handle>_'}
 - Test account email: _<your-alias>@bugcrowdninja.com_
 """
 
@@ -880,6 +950,7 @@ The closest VRT category for this finding is _<VRT-path>_, which Bugcrowd defaul
 
 **Severity:** {severity}
 **Chain ID / Contract:** {asset}
+**Reporter:** {user}
 **Date:** {today}
 
 ## Summary
@@ -957,17 +1028,158 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 
 # ============================================================
+# correlate — match observed blind-XSS OOB callbacks to planted canaries
+# ============================================================
+def _load_memory():
+    """engine/memory.py is a flat script (clone-mode only). Returns the module or None."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "memory.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import memory as memory_mod  # noqa: PLC0415 (lazy, clone-mode-only import)
+    return memory_mod
+
+
+def cmd_correlate(args: argparse.Namespace) -> int:
+    mem = _load_memory()
+    if mem is None:
+        say(color("  correlate needs engine/memory.py (clone mode only)", "red"))
+        return 2
+    if args.dir:
+        os.environ["BUGHUNTER_MEMORY_DIR"] = args.dir
+    if args.tokens in (None, "-"):
+        raw = sys.stdin.read()
+    else:
+        p = Path(args.tokens)
+        if not p.exists():
+            say(color(f"  tokens file not found: {p}", "red"))
+            return 2
+        raw = p.read_text(encoding="utf-8")
+    observed = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    findings = mem.correlate_callbacks(observed)
+    section("correlate — blind-XSS OOB callbacks")
+    if not findings:
+        pend = mem.pending_plants()
+        say(f"  No new callbacks matched. {len(pend)} plant(s) still outstanding.")
+        return 0
+    for f in findings:
+        say(f"  {color('CALLBACK', 'green')} {f['vuln_class']} @ {f['url']} "
+            f"(canary {f['canary']}, sink {f['param'] or '-'}, engagement {f['engagement']})")
+        if args.record:
+            mem.record_finding(f["engagement"], f["host"], [], f,
+                               {"severity": f["severity"], "reason": f["evidence"]})
+    say()
+    say(f"  {len(findings)} new finding(s)"
+        + (" recorded to the ledger." if args.record else " (use --record to file them)."))
+    return 0
+
+
+# ============================================================
 # surface — consume a recon manifest, print the ranked surface
 # ============================================================
+def _load_diff_engine():
+    """engine/diff.py is a flat script (not packaged with cbh) — only available in
+    clone mode. Returns the imported module, or None if unavailable."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "diff.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import diff as diff_engine  # noqa: PLC0415 (lazy, clone-mode-only import)
+    return diff_engine
+
+
+def _resolve_recon_manifest(target: str, explicit_manifest: str | None) -> tuple[Path | None, str | None]:
+    """Resolve recon/<target>/manifest.json, kept inside the recon/ tree.
+
+    A user-supplied target feeds a path join, so a traversal value (../../x, an
+    absolute path, an embedded slash) could otherwise read or write outside
+    recon/. Validate the target as a hostname first (fail-closed), then confirm
+    the resolved path really sits under recon/. Returns (path, None) or (None, error)."""
+    if explicit_manifest:
+        return Path(explicit_manifest), None
+    safe_target = _recon_hostname(target)
+    if safe_target is None:
+        return None, f"invalid target: {target}"
+    for base in (REPO_ROOT / "recon", Path.cwd() / "recon"):
+        safe_base = base.resolve()
+        cand = (safe_base / safe_target / "manifest.json").resolve()
+        if safe_base in cand.parents and cand.exists():
+            return cand, None
+    return None, f"no recon manifest for {target}. Run:  cbh recon {target}"
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    diffmod = _load_diff_engine()
+    if diffmod is None:
+        print("[error] cbh diff needs a full repo clone (engine/diff.py not found); "
+              "the pip-installed cbh package doesn't bundle it", file=sys.stderr)
+        return 1
+
+    target = args.target
+    mpath, err = _resolve_recon_manifest(target, getattr(args, "manifest", None))
+    if err:
+        print(f"[error] {err}", file=sys.stderr)
+        return 1
+    if not mpath or not mpath.exists():
+        print(f"[error] no recon manifest for {target}. Run:  cbh recon {target}", file=sys.stderr)
+        return 1
+    try:
+        current = json.loads(mpath.read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"[error] could not parse {mpath}: {e}", file=sys.stderr)
+        return 1
+    if not isinstance(current, dict):
+        print(f"[error] invalid recon manifest at {mpath}: expected a JSON object", file=sys.stderr)
+        return 1
+
+    snapshots_dir = mpath.parent / ".snapshots"
+    snapshots_dir.mkdir(parents=True, exist_ok=True)
+
+    baseline = None
+    baseline_path = diffmod.latest_snapshot(snapshots_dir)
+    if baseline_path is not None:
+        try:
+            loaded_baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            print(f"[warn] could not parse snapshot {baseline_path}: {e} — treating as first run",
+                  file=sys.stderr)
+        else:
+            if isinstance(loaded_baseline, dict):
+                baseline = loaded_baseline
+            else:
+                print(f"[warn] invalid snapshot {baseline_path}: expected a JSON object — "
+                      "treating as first run", file=sys.stderr)
+
+    diff = diffmod.diff_manifests(baseline, current)
+    report = diffmod.format_diff_report(diff)
+
+    section(f"diff — {diff.get('target', target)}")
+    say(report)
+
+    report_path = mpath.parent / "REGRESSION.md"
+    report_path.write_text(report, encoding="utf-8")
+    say(f"  {report_path}")
+
+    if not getattr(args, "no_save", False):
+        new_snapshot = snapshots_dir / diffmod.snapshot_filename()
+        new_snapshot.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+        say(f"  {new_snapshot}  {color('(new baseline)', 'dim')}")
+
+    if diffmod.has_signal(diff) and not diff.get("first_run"):
+        say()
+        say(f"  Next: {color('/surface ' + target, 'bold')} to re-rank, "
+            f"or hunt the new assets/surface listed above first")
+    return 0
+
+
 def cmd_surface(args: argparse.Namespace) -> int:
     target = args.target
-    mpath = Path(args.manifest) if getattr(args, "manifest", None) else None
-    if not mpath:
-        for base in (REPO_ROOT / "recon", Path.cwd() / "recon"):
-            cand = base / target / "manifest.json"
-            if cand.exists():
-                mpath = cand
-                break
+    mpath, err = _resolve_recon_manifest(target, getattr(args, "manifest", None))
+    if err:
+        print(f"[error] {err}", file=sys.stderr)
+        return 1
     if not mpath or not mpath.exists():
         print(f"[error] no recon manifest for {target}. Run:  cbh recon {target}", file=sys.stderr)
         return 1
@@ -1048,7 +1260,9 @@ def cmd_scope_import(args: argparse.Namespace) -> int:
                 warn(f"program submission state is {rec.get('submission_state')!r}")
             warn(f"{program.platform}/{program.handle} from {where}")
         elif args.json:
-            program = si.program_from_json(json.loads(Path(args.json).read_text(encoding="utf-8")))
+            program = si.program_from_json(
+                json.loads(Path(args.json).read_text(encoding="utf-8")),
+                allow_partial=getattr(args, "allow_partial", False))
             program.source = "HackerOne MCP / JSON"
         else:
             raw = sys.stdin.read() if args.text == "-" else Path(args.text).read_text(encoding="utf-8")
@@ -1080,6 +1294,10 @@ def cmd_scope_import(args: argparse.Namespace) -> int:
         warn("entries under '## Needs manual review' are NOT rules until you move them")
     if s["in_rules"] == 0:
         warn("no in-scope host rules: default deny will reject every target")
+    if getattr(program, "partial", False):
+        warn("PARTIAL scope import (--allow-partial): the export was truncated, so missing "
+             "out-of-scope rules may leave excluded hosts testable — re-import a complete "
+             "export before running the engine")
     return 0
 
 
@@ -1135,6 +1353,14 @@ def main() -> int:
     p_surface.add_argument("--manifest", help="explicit path to a manifest.json")
     p_surface.set_defaults(func=cmd_surface)
 
+    p_diff = sub.add_parser("diff", help="regression diff: what's new since the last recon snapshot")
+    p_diff.add_argument("target", help="target whose recon/<target>/manifest.json to compare")
+    p_diff.add_argument("--manifest", help="explicit path to the current manifest.json")
+    p_diff.add_argument("--no-save", action="store_true",
+                        help="diff against the last snapshot but don't save a new one "
+                             "(dry run — e.g. re-checking without advancing the baseline)")
+    p_diff.set_defaults(func=cmd_diff)
+
     p_class = sub.add_parser("classify", help="pattern-match URL to hunt-* skills")
     p_class.add_argument("url", help="single URL to classify")
     _add_proxy_args(p_class)
@@ -1179,7 +1405,19 @@ def main() -> int:
                           help="use a local bounty-targets-data dump instead of downloading it")
     p_import.add_argument("--refresh", action="store_true",
                           help="re-download the dump even if the cached copy is fresh (<6h)")
+    p_import.add_argument("--allow-partial", action="store_true",
+                          help="import a truncated HackerOne export anyway (dangerous: missing "
+                               "out-of-scope rules can leave excluded hosts testable)")
     p_import.set_defaults(func=cmd_scope_import)
+
+    p_corr = sub.add_parser("correlate",
+                            help="match observed blind-XSS OOB callbacks to planted canaries (cross-run)")
+    p_corr.add_argument("tokens", nargs="?", default="-",
+                        help="file of observed canary tokens, one per line ('-' or omitted = stdin)")
+    p_corr.add_argument("--record", action="store_true",
+                        help="also file matched callbacks into the findings ledger")
+    p_corr.add_argument("--dir", help="ledger dir (default ~/.claude/bughunter/memory)")
+    p_corr.set_defaults(func=cmd_correlate)
 
     args = parser.parse_args()
     return args.func(args)

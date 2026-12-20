@@ -86,7 +86,16 @@ uninstall_bundle() {
   echo "Uninstalling $BUNDLE_NAME using $MANIFEST"
   local rel target other owned removed=0 kept=0 label
   while IFS= read -r rel; do
+    rel="${rel%$'\r'}"                    # tolerate a CRLF manifest
     [ -z "$rel" ] && continue
+    # Only remove what the installer actually writes: skills/commands/scripts + a
+    # single safe name. A corrupted or hand-edited line (`../precious`) must never
+    # reach rm -rf outside ~/.claude (#282).
+    name="${rel#*/}"
+    case "$rel" in skills/*|commands/*|scripts/*) ;; *)
+      echo "! skipping unsafe manifest entry: $rel"; continue ;; esac
+    case "$name" in */*|''|*..*|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*)
+      echo "! skipping unsafe manifest entry: $rel"; continue ;; esac
     target="$HOME/.claude/$rel"
     owned=0
     for other in "$MANIFEST_DIR"/*.txt; do
@@ -174,7 +183,13 @@ install_skills() {
   echo "Skills →  $dest   ($label)"
   for skill_dir in "$REPO_DIR/skills"/*/; do
     name="$(basename "$skill_dir")"
-    if [ -d "$dest/$name" ] && [ ! -L "$dest/$name" ]; then
+    if [ -L "$dest/$name" ]; then
+      # A symlinked skill dir is user-managed shared state. Move the link aside
+      # OUTSIDE the loading path — cp -r would follow it and nest a duplicate
+      # copy inside the symlink target.
+      prepare_backup_dir "$label"
+      mv "$dest/$name" "$BACKUP_DEST/$label/$name"
+    elif [ -d "$dest/$name" ]; then
       # Already present and byte-identical (e.g. a sibling bundle installed the
       # same shared skill) → skip; no needless backup, no "last installer wins".
       if diff -rq --exclude=__pycache__ "$skill_dir" "$dest/$name" >/dev/null 2>&1; then

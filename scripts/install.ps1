@@ -10,7 +10,7 @@
 #   - scripts\hunt.ps1 -> ~\.claude\scripts\hunt.ps1 + dot-sourced from
 #                         the PowerShell profile ($PROFILE) automatically
 #
-# MULTI-HARNESS FLAGS (skills only - the 82 SKILL.md files. Slash commands,
+# MULTI-HARNESS FLAGS (skills only - the SKILL.md files. Slash commands,
 # the plugin marketplace, and the /hunt engine are Claude-Code-specific and do
 # NOT port; other harnesses get the knowledge, not the orchestration):
 #   -Agents        force-copy skills -> ~\.agents\skills\  (Codex; OpenCode reads ~\.claude)
@@ -200,6 +200,13 @@ function Uninstall-Bundle {
     })
     $removed = 0; $kept = 0
     foreach ($rel in (Get-Content -LiteralPath $Manifest | Where-Object { $_ })) {
+        $rel = $rel -replace '\r$', ''        # tolerate a CRLF manifest
+        # Only remove what the installer writes (#282): a corrupted `../precious`
+        # line must never reach Remove-Item -Recurse outside ~/.claude.
+        if ($rel -notmatch '^(skills|commands|scripts)/[A-Za-z0-9][A-Za-z0-9._-]*$' -or $rel -match '\.\.' -or $rel -match '[:\\]') {
+            Write-Host "! skipping unsafe manifest entry: $rel"
+            continue
+        }
         $target = Join-Path $HOME ".claude\$rel"
         $owned = $false
         foreach ($s in $otherSets) { if ($s -contains $rel) { $owned = $true; break } }

@@ -24,6 +24,7 @@ Stdlib only — no pip install needed in CI.
 Usage:
     python3 scripts/check_doc_counts.py
 """
+import hashlib
 import os
 import re
 import sys
@@ -31,6 +32,15 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKILLS_DIR = os.path.join(REPO, "skills")
 COMMANDS_DIR = os.path.join(REPO, "commands")
+
+# The banner rasters (PNG/JPG) are rendered from banner-v2.svg but carry the
+# counts as pixels, so the text checks above cannot read them. A count bump edits
+# the SVG; GitHub's social/app preview uses the raster, which then silently shows
+# the old number. The sidecar hash records which SVG the rasters were rendered
+# from; scripts/render_banner.py re-renders them and rewrites it.
+BANNER_SVG = "assets/banner-v2.svg"
+BANNER_RASTERS = ("assets/banner-v2.png", "assets/banner-v2.jpg")
+BANNER_SIDECAR = "assets/banner-v2.svg.sha256"
 
 
 def count_skills():
@@ -56,7 +66,7 @@ def read(path):
 # (file, regex with one capture group per checked number, key or tuple of keys
 # into the `actual` dict, human label for error messages)
 CHECKS = [
-    ("README.md", r"\*\*(\d+) skills\*\* · 15 slash commands", "total", "hero line skill count"),
+    ("README.md", r"\*\*(\d+) skills\*\* · \d+ slash commands", "total", "hero line skill count"),
     ("README.md", r"skills\*\* · (\d+) slash commands ·", "commands", "hero line command count"),
     ("README.md", r"\| (\d+) skills \+ (\d+) slash commands \|", ("total", "commands"), "install-path comparison table"),
     ("README.md", r"\*\*(\d+) skills\*\*, auto-loaded", "total", "'What's inside' intro"),
@@ -77,6 +87,47 @@ CHECKS = [
     ("docs/architecture.md", r"a (\d+)-skill `hunt-\*` sub-stack", "hunt", "doc intro"),
     ("docs/architecture.md", r"Of (\d+) skills: \d+ original", "total", "source-breakdown sentence"),
     ("docs/architecture.md", r"\*\*(\d+) `hunt-\*` skills\*\* \| original \+ community", "hunt", "phase-3 detail table"),
+    # --- plugin manifests, banner, and the Pages site: these assert the counts too,
+    #     and used to drift silently because nothing checked them (banner COMMANDS
+    #     stat was stale at 15 while the rest said 16). Added so a count bump that
+    #     misses any of them fails CI instead of becoming a bug report. ---
+    (".claude-plugin/marketplace.json", r'"(\d+)-skill bug-hunting', "total", "marketplace.json description skill count"),
+    (".claude-plugin/marketplace.json", r"(\d+) hunt-\* web/vuln-class", "hunt", "marketplace.json hunt count"),
+    (".claude-plugin/marketplace.json", r"(\d+) slash commands", "commands", "marketplace.json command count"),
+    (".claude-plugin/plugin.json", r'"(\d+)-skill bug-hunting', "total", "plugin.json description skill count"),
+    (".claude-plugin/plugin.json", r"(\d+) hunt-\* web/vuln-class", "hunt", "plugin.json hunt count"),
+    (".claude-plugin/plugin.json", r"(\d+) slash commands included", "commands", "plugin.json command count"),
+    ("docs/_config.yml", r"operator\. (\d+) skills,", "total", "_config.yml site-description skill count"),
+    ("docs/index.md", r"\*\*(\d+) skills\*\* across recon", "total", "docs/index.md intro skill count"),
+    ("docs/index.md", r"across recon, (\d+) web-app vuln-class", "hunt", "docs/index.md hunt count"),
+    ("docs/multi-harness.md", r"The (\d+) skills are plain", "total", "multi-harness.md intro skill count"),
+    ("docs/multi-harness.md", r"The \*\*(\d+) skills\*\* \(payloads", "total", "multi-harness.md port-note skill count"),
+    ("docs/multi-harness.md", r"all (\d+) skills still work", "total", "multi-harness.md caveat skill count"),
+    ("assets/banner-v2.svg", r">(\d+) Agent Skills for bug hunting", "total", "banner subtitle skill count"),
+    ("assets/banner-v2.svg", r'x="147"[^>]*class="red">(\d+)</text>', "total", "banner SKILLS stat"),
+    ("assets/banner-v2.svg", r'x="440"[^>]*class="red">(\d+)</text>', "commands", "banner COMMANDS stat"),
+    ("assets/banner-v2.svg", r'x="733"[^>]*class="red">(\d+)</text>', "hunt", "banner HUNT MODULES stat"),
+    ("assets/banner-v2.svg", r"# (\d+) skills across", "total", "banner terminal skill count"),
+    # The architecture diagrams (README/docs copies) sat at 82 skills / 57 hunt-* through
+    # two count bumps because nothing checked them.
+    *[(f"{d}/architecture-overview.svg", pattern, key, f"{d} architecture-overview {label}")
+      for d in ("assets", "docs/assets")
+      for pattern, key, label in (
+          (r"with (\d+) skills mapped to phases", "total", "desc skill count"),
+          (r"Claude-BugHunter — (\d+) skills, 6-phase workflow", "total", "title skill count"),
+          (r">(\d+) hunt-\* skills<", "hunt", "hunt column count"))],
+    *[(f"{d}/capability-map.svg", pattern, "total", f"{d} capability-map {label}")
+      for d in ("assets", "docs/assets")
+      for pattern, label in (
+          (r"3-layer architecture with (\d+) skills", "aria-label skill count"),
+          (r"· (\d+) SKILLS · 3 LAYERS", "header skill count"))],
+    ("docs/_layouts/home.html", r"operator\. (\d+) skills,", "total", "home.html meta skill count"),
+    ("docs/_layouts/home.html", r"Browse (\d+) skills", "total", "home.html browse-button skill count"),
+    ("docs/_layouts/home.html", r'data-to="(\d+)">(\d+)</div><div class="l">Skills</div>', ("total", "total"), "home.html count-up Skills tile"),
+    ("docs/_layouts/home.html", r'data-to="(\d+)">(\d+)</div><div class="l">Hunt modules</div>', ("hunt", "hunt"), "home.html count-up Hunt-modules tile"),
+    ("docs/_layouts/home.html", r'data-to="(\d+)">(\d+)</div><div class="l">Slash commands</div>', ("commands", "commands"), "home.html count-up Slash-commands tile"),
+    ("docs/_layouts/home.html", r'<p class="sub">(\d+) skills auto-loading', "total", "home.html closing skill count"),
+    ("docs/_layouts/home.html", r"<h3>(\d+) vuln-class skills</h3>", "hunt", "home.html web capability card hunt count"),
 ]
 
 
@@ -125,6 +176,34 @@ def check_catalog_section_sum(errors, actual):
         errors.append(f"docs/skills.md: section headers sum to {total}, actual total is {actual['total']}")
 
 
+def check_banner_rasters(errors):
+    """The PNG/JPG banners are rendered from banner-v2.svg; the count checks only
+    read the SVG's text. Enforce that the rasters were re-rendered after the last
+    SVG change, by comparing the sidecar hash to the current SVG hash. This is why
+    a count bump cannot land with a stale banner preview (it happened once)."""
+    svg_path = os.path.join(REPO, BANNER_SVG)
+    if not os.path.exists(svg_path):
+        return
+    for r in BANNER_RASTERS:
+        if not os.path.exists(os.path.join(REPO, r)):
+            errors.append(f"{r}: banner raster missing — run `python3 scripts/render_banner.py`")
+    sidecar = os.path.join(REPO, BANNER_SIDECAR)
+    if not os.path.exists(sidecar):
+        errors.append(f"{BANNER_SIDECAR}: missing — run `python3 scripts/render_banner.py` "
+                      "to render the rasters and record the SVG hash")
+        return
+    with open(svg_path, "rb") as f:
+        current = hashlib.sha256(f.read()).hexdigest()
+    with open(sidecar, encoding="utf-8") as f:
+        parts = f.read().split()
+    stored = parts[0] if parts else ""
+    if stored != current:
+        errors.append(
+            f"banner rasters are stale: {BANNER_SVG} changed since the PNG/JPG were rendered "
+            f"(sidecar {stored[:12]}… != svg {current[:12]}…) — run `python3 scripts/render_banner.py`"
+        )
+
+
 def main():
     total, hunt = count_skills()
     commands = count_commands()
@@ -133,12 +212,14 @@ def main():
     errors = check_assertions(actual)
     check_readme_table_sum(errors, actual)
     check_catalog_section_sum(errors, actual)
+    check_banner_rasters(errors)
 
     for e in errors:
         print(f"::error:: {e}" if os.environ.get("GITHUB_ACTIONS") else f"ERROR {e}")
 
     print(f"\nGround truth: {total} skills ({hunt} hunt-*), {commands} slash commands.")
-    print(f"Checked {len(CHECKS)} doc assertions + 2 structural sums: {len(errors)} error(s).")
+    print(f"Checked {len(CHECKS)} doc assertions + 2 structural sums + banner raster freshness: "
+          f"{len(errors)} error(s).")
     return 1 if errors else 0
 
 
